@@ -1,0 +1,1569 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAppOwner() {
+      return isSignedIn() &&
+             'email' in request.auth.token &&
+             request.auth.token.email == 'traom.official@gmail.com';
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn() &&
+             'email' in request.auth.token &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() >= 5 &&
+             request.auth.token.email.size() <= 120 &&
+             request.auth.token.email_verified == true;
+    }
+
+    function isValidTeamEmailKey(emailKey) {
+      return emailKey is string &&
+             emailKey.size() >= 5 &&
+             emailKey.size() <= 120 &&
+             emailKey.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function teamMemberPath() {
+      return /databases/$(database)/documents/admin_team_members/$(request.auth.token.email.lower());
+    }
+
+    function isActiveTeamMember() {
+      return hasVerifiedEmail() &&
+             exists(teamMemberPath()) &&
+             get(teamMemberPath()).data.active == true;
+    }
+
+    function isTeamRole(allowedRoles) {
+      return isActiveTeamMember() &&
+             (get(teamMemberPath()).data.role in allowedRoles);
+    }
+
+    function canAccessAdminAnalytics() {
+      return isAppOwner() || isTeamRole(['CO_ADMIN', 'MODERATOR', 'ANALYST']);
+    }
+
+    function canModerateAdminContent() {
+      return isAppOwner() || isTeamRole(['CO_ADMIN', 'MODERATOR']);
+    }
+
+    function canManageAdminControls() {
+      return isAppOwner() || isTeamRole(['CO_ADMIN']);
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidBoundedStringList(list, minSize, maxSize) {
+      return list is list &&
+             list.size() >= minSize &&
+             list.size() <= maxSize &&
+             (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 128));
+    }
+
+    // 3. Entity Validators
+    function isValidUserProfile(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             (!('traomId' in data) || (data.traomId is string && (data.traomId == '' || data.traomId.matches('^TBB-[0-9]{2,7}$')))) &&
+             data.email is string && data.email.size() <= 120 &&
+             (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+             (!('age' in data) || (data.age is string && data.age.size() <= 4)) &&
+             (!('gender' in data) || (data.gender is string && data.gender.size() <= 30)) &&
+             (!('featuredDestination' in data) || (data.featuredDestination is string && data.featuredDestination.size() <= 100)) &&
+             (!('featuredPhotoUrl' in data) || (data.featuredPhotoUrl is string && data.featuredPhotoUrl.size() <= 1000)) &&
+             data.avatarInitials is string && data.avatarInitials.size() >= 1 && data.avatarInitials.size() <= 4 &&
+             data.status is string && data.status.size() <= 160 &&
+             (!('photoBase64' in data) || (data.photoBase64 is string && data.photoBase64.size() <= 180000)) &&
+             (!('coverPhotoBase64' in data) || (data.coverPhotoBase64 is string && data.coverPhotoBase64.size() <= 180000)) &&
+             (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 100)) &&
+             (!('emergencyContact' in data) || (data.emergencyContact is string && data.emergencyContact.size() <= 80)) &&
+             (!('travelStyles' in data) || (data.travelStyles is list && data.travelStyles.size() <= 8 && (data.travelStyles.size() == 0 || (data.travelStyles[0] is string && data.travelStyles[0].size() >= 1 && data.travelStyles[0].size() <= 30)))) &&
+             (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 300)) &&
+             (!('communityBanUntilMillis' in data) || (data.communityBanUntilMillis is int && data.communityBanUntilMillis >= 0 && data.communityBanUntilMillis <= request.time.toMillis() + 86400000)) &&
+             (!('blockedUids' in data) || isValidBoundedStringList(data.blockedUids, 0, 200)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTraomIdCreate(data) {
+      return !('traomId' in data) ||
+             data.traomId == '' ||
+             (exists(/databases/$(database)/documents/traom_ids/$(data.traomId)) &&
+              get(/databases/$(database)/documents/traom_ids/$(data.traomId)).data.uid == request.auth.uid);
+    }
+
+    function isValidTraomIdUpdate(cur, nxt) {
+      return !('traomId' in nxt) ||
+             nxt.traomId == '' ||
+             (('traomId' in cur) && cur.traomId != null && cur.traomId != '' && nxt.traomId == cur.traomId) ||
+             ((!('traomId' in cur) || cur.traomId == null || cur.traomId == '') &&
+              exists(/databases/$(database)/documents/traom_ids/$(nxt.traomId)) &&
+              get(/databases/$(database)/documents/traom_ids/$(nxt.traomId)).data.uid == request.auth.uid);
+    }
+
+    function isValidTraomIdBackfill(cur, nxt, targetUid) {
+      return (request.auth.uid == targetUid || isAppOwner()) &&
+             (!('traomId' in cur) || cur.traomId == null || cur.traomId == '') &&
+             nxt.traomId is string &&
+             nxt.traomId.matches('^TBB-[0-9]{2,7}$') &&
+             nxt.diff(cur).affectedKeys().hasOnly(['traomId', 'updatedAt']) &&
+             nxt.updatedAt is timestamp && nxt.updatedAt <= request.time &&
+             exists(/databases/$(database)/documents/traom_ids/$(nxt.traomId)) &&
+             get(/databases/$(database)/documents/traom_ids/$(nxt.traomId)).data.uid == targetUid;
+    }
+
+    function isNotCommunityBanned() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return !exists(userPath) ||
+             !('communityBanUntilMillis' in get(userPath).data) ||
+             get(userPath).data.communityBanUntilMillis <= request.time.toMillis();
+    }
+
+    function isValidTravelerBadge(data) {
+      return data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             (!('traomId' in data) || (data.traomId is string && (data.traomId == '' || data.traomId.matches('^TBB-[0-9]{2,7}$')))) &&
+             data.avatarInitials is string && data.avatarInitials.size() >= 1 && data.avatarInitials.size() <= 4 &&
+             data.status is string && data.status.size() <= 160 &&
+             (!('photoBase64' in data) || (data.photoBase64 is string && data.photoBase64.size() <= 180000)) &&
+             (!('coverPhotoBase64' in data) || (data.coverPhotoBase64 is string && data.coverPhotoBase64.size() <= 180000)) &&
+             (!('featuredDestination' in data) || (data.featuredDestination is string && data.featuredDestination.size() <= 100)) &&
+             data.discoverable is bool &&
+             (!('isOnline' in data) || data.isOnline is bool) &&
+             (!('lastActiveAt' in data) || (data.lastActiveAt is timestamp && data.lastActiveAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTrip(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 100 &&
+             data.startDate is string && data.startDate.size() >= 1 && data.startDate.size() <= 30 &&
+             data.endDate is string && data.endDate.size() >= 1 && data.endDate.size() <= 30 &&
+             data.tripType in ['mountains', 'coast', 'city', 'adventure'] &&
+             data.currency in ['INR', 'USD', 'EUR'] &&
+             data.coverKey in ['mountains', 'coast', 'hero'] &&
+             (!('photoBase64' in data) || (data.photoBase64 is string && data.photoBase64.size() <= 180000)) &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             (!('inviteCode' in data) || (data.inviteCode is string && data.inviteCode.size() <= 16)) &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             (!('adminUids' in data) || isValidBoundedStringList(data.adminUids, 0, 500)) &&
+             data.shareLiveLocation is bool &&
+             data.adminOnlyChat is bool &&
+             data.status in ['active', 'completed'] &&
+             data.estimatedBudget is number && data.estimatedBudget >= 0 && data.estimatedBudget <= 100000000 &&
+             (!('pinnedItinerarySteps' in data) || (data.pinnedItinerarySteps is list && data.pinnedItinerarySteps.size() <= 20 && (data.pinnedItinerarySteps.size() == 0 || (data.pinnedItinerarySteps[0] is string && data.pinnedItinerarySteps[0].size() <= 300)))) &&
+             (!('sharedAlbumUrl' in data) || (data.sharedAlbumUrl is string && data.sharedAlbumUrl.size() <= 500 && (data.sharedAlbumUrl == '' || data.sharedAlbumUrl.matches('^https://.*')))) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isTripAdminData(tripData) {
+      return isSignedIn() &&
+             (tripData.createdBy == request.auth.uid ||
+              ('adminUids' in tripData && (request.auth.uid in tripData.adminUids)));
+    }
+
+    function isTripMember(tripId) {
+      let tripPath = /databases/$(database)/documents/trips/$(tripId);
+      return isSignedIn() &&
+             exists(tripPath) &&
+             (request.auth.uid in get(tripPath).data.memberUids);
+    }
+
+    function isTripAdmin(tripId) {
+      let tripPath = /databases/$(database)/documents/trips/$(tripId);
+      return exists(tripPath) && isTripAdminData(get(tripPath).data);
+    }
+
+    function canUpdateTrip(tripId, cur, nxt) {
+      let uid = request.auth.uid;
+      let isMember = uid in cur.memberUids;
+      let changed = nxt.diff(cur).affectedKeys();
+      let sameOwner = nxt.createdBy == cur.createdBy;
+      let activeSameOwner = cur.status != 'completed' && sameOwner;
+      return nxt.createdAt == cur.createdAt &&
+             (
+               (activeSameOwner &&
+                (
+                  (isTripAdminData(cur) &&
+                   (cur.createdBy in nxt.memberUids) &&
+                   (!('adminUids' in nxt) || (cur.createdBy in nxt.adminUids)) &&
+                   changed.hasOnly(['name', 'destination', 'startDate', 'endDate', 'tripType', 'currency', 'coverKey', 'photoBase64', 'inviteCode', 'memberUids', 'adminUids', 'shareLiveLocation', 'adminOnlyChat', 'status', 'estimatedBudget', 'pinnedItinerarySteps', 'sharedAlbumUrl', 'updatedAt'])) ||
+                  (isMember && changed.hasOnly(['estimatedBudget', 'updatedAt'])) ||
+                  (isMember && changed.hasOnly(['pinnedItinerarySteps', 'updatedAt'])) ||
+                  (isMember && (!('inviteCode' in cur) || cur.inviteCode == '') && changed.hasOnly(['inviteCode', 'updatedAt'])) ||
+                  (!isMember &&
+                   'inviteCode' in cur &&
+                   cur.inviteCode.size() >= 4 &&
+                   exists(/databases/$(database)/documents/trip_invites/$(cur.inviteCode)) &&
+                   get(/databases/$(database)/documents/trip_invites/$(cur.inviteCode)).data.tripId == tripId &&
+                   (uid in nxt.memberUids) &&
+                   nxt.memberUids.size() == cur.memberUids.size() + 1 &&
+                   nxt.memberUids.hasAll(cur.memberUids) &&
+                   changed.hasOnly(['memberUids', 'updatedAt'])) ||
+                  (!isMember &&
+                   exists(/databases/$(database)/documents/trip_invitations/$(tripId + '_' + uid)) &&
+                   get(/databases/$(database)/documents/trip_invitations/$(tripId + '_' + uid)).data.status == 'pending' &&
+                   get(/databases/$(database)/documents/trip_invitations/$(tripId + '_' + uid)).data.recipientUid == uid &&
+                   (uid in nxt.memberUids) &&
+                   nxt.memberUids.size() == cur.memberUids.size() + 1 &&
+                   nxt.memberUids.hasAll(cur.memberUids) &&
+                   changed.hasOnly(['memberUids', 'updatedAt']))
+                )) ||
+               (nxt.status == cur.status &&
+                sameOwner &&
+                isMember &&
+                cur.createdBy != uid &&
+                !(uid in nxt.memberUids) &&
+                (!('adminUids' in nxt) || !(uid in nxt.adminUids)) &&
+                (cur.createdBy in nxt.memberUids) &&
+                nxt.memberUids.size() == cur.memberUids.size() - 1 &&
+                cur.memberUids.hasAll(nxt.memberUids) &&
+                changed.hasOnly(['memberUids', 'adminUids', 'updatedAt'])) ||
+               (nxt.status == cur.status &&
+                cur.createdBy == uid &&
+                isMember &&
+                !(uid in nxt.memberUids) &&
+                (!('adminUids' in nxt) || !(uid in nxt.adminUids)) &&
+                nxt.memberUids.size() == cur.memberUids.size() - 1 &&
+                nxt.memberUids.size() >= 1 &&
+                cur.memberUids.hasAll(nxt.memberUids) &&
+                nxt.createdBy != uid &&
+                (nxt.createdBy in nxt.memberUids) &&
+                ('adminUids' in nxt) &&
+                (nxt.createdBy in nxt.adminUids) &&
+                nxt.memberUids.hasAll(nxt.adminUids) &&
+                changed.hasOnly(['createdBy', 'memberUids', 'adminUids', 'updatedAt'])) ||
+               (sameOwner &&
+                isTripAdminData(cur) &&
+                nxt.status == cur.status &&
+                changed.hasOnly(['sharedAlbumUrl', 'updatedAt']))
+             );
+    }
+
+    function isValidTripInvite(data) {
+      return data.inviteCode is string && data.inviteCode.size() >= 4 && data.inviteCode.size() <= 16 &&
+             data.inviteCode.matches('^[A-Z0-9]+$') &&
+             data.tripId is string && isValidId(data.tripId) &&
+             data.tripName is string && data.tripName.size() >= 1 && data.tripName.size() <= 80 &&
+             data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 100 &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidPendingTripInvite(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.tripName is string && data.tripName.size() >= 1 && data.tripName.size() <= 80 &&
+             data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 100 &&
+             data.startDate is string && data.startDate.size() >= 1 && data.startDate.size() <= 30 &&
+             data.endDate is string && data.endDate.size() >= 1 && data.endDate.size() <= 30 &&
+             data.tripType in ['mountains', 'coast', 'city', 'adventure'] &&
+             data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+             data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+             data.recipientName is string && data.recipientName.size() >= 1 && data.recipientName.size() <= 80 &&
+             data.status in ['pending', 'accepted', 'declined'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTripMessage(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+             data.senderInitials is string && data.senderInitials.size() >= 1 && data.senderInitials.size() <= 4 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+             data.messageType in ['text', 'system', 'poll'] &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             (!('seenByUids' in data) || (data.seenByUids is list && data.seenByUids.size() <= 500)) &&
+             (!('seenByEntries' in data) || (data.seenByEntries is list && data.seenByEntries.size() <= 500)) &&
+             (!('edited' in data) || data.edited is bool) &&
+             (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
+             (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 80)) &&
+             (!('replyToContent' in data) || (data.replyToContent is string && data.replyToContent.size() <= 300)) &&
+             (!('pollOptions' in data) || (data.pollOptions is list && data.pollOptions.size() >= 2 && data.pollOptions.size() <= 6 && data.pollOptions[0] is string && data.pollOptions[0].size() >= 1 && data.pollOptions[0].size() <= 120)) &&
+             (!('pollVotes' in data) || (data.pollVotes is list && data.pollVotes.size() <= 500)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidPackingItem(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.category in ['Essentials', 'Gear', 'Clothing', 'Documents', 'Health', 'Other'] &&
+             data.packed is bool &&
+             (!('assignedToUid' in data) || (data.assignedToUid is string && data.assignedToUid.size() <= 128)) &&
+             (!('assignedToName' in data) || (data.assignedToName is string && data.assignedToName.size() <= 80)) &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidExpense(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.category in ['Stay', 'Food', 'Travel', 'Activity', 'Other'] &&
+             data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+             data.currency in ['INR', 'USD', 'EUR'] &&
+             data.paidByUid is string && data.paidByUid.size() >= 1 && data.paidByUid.size() <= 128 &&
+             data.paidByName is string && data.paidByName.size() >= 1 && data.paidByName.size() <= 80 &&
+             isValidBoundedStringList(data.splitAmongUids, 1, 500) &&
+             isValidBoundedStringList(data.settledByUids, 0, 500) &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             (!('receiptBase64' in data) || (data.receiptBase64 is string && data.receiptBase64.size() <= 180000)) &&
+             (!('linkedTxId' in data) || (data.linkedTxId is string && data.linkedTxId.size() <= 128)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLiveLocation(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+             data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+             data.accuracyMeters is number && data.accuracyMeters >= 0 && data.accuracyMeters <= 50000 &&
+             data.isSharing is bool &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidLocationRequest(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.tripName is string && data.tripName.size() >= 1 && data.tripName.size() <= 80 &&
+             data.requesterUid is string && data.requesterUid.size() >= 1 && data.requesterUid.size() <= 128 &&
+             data.requesterName is string && data.requesterName.size() >= 1 && data.requesterName.size() <= 80 &&
+             data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+             data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 80 &&
+             data.requesterUid != data.targetUid &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidBudgetEstimate(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+             data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 100 &&
+             data.days is int && data.days >= 1 && data.days <= 365 &&
+             data.travelersCount is int && data.travelersCount >= 1 && data.travelersCount <= 100 &&
+             data.transportCost is number && data.transportCost >= 0 && data.transportCost <= 100000000 &&
+             data.stayPerNight is number && data.stayPerNight >= 0 && data.stayPerNight <= 100000000 &&
+             data.foodPerDay is number && data.foodPerDay >= 0 && data.foodPerDay <= 100000000 &&
+             data.activitiesCost is number && data.activitiesCost >= 0 && data.activitiesCost <= 100000000 &&
+             data.bufferPercent is int && data.bufferPercent >= 0 && data.bufferPercent <= 100 &&
+             data.currency in ['INR', 'USD', 'EUR'] &&
+             data.totalCost is number && data.totalCost >= 0 && data.totalCost <= 1000000000 &&
+             data.perPersonCost is number && data.perPersonCost >= 0 && data.perPersonCost <= 1000000000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSavedItinerary(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.placeName is string && data.placeName.size() >= 1 && data.placeName.size() <= 120 &&
+             data.region is string && data.region.size() <= 120 &&
+             data.bestSeason is string && data.bestSeason.size() <= 60 &&
+             data.budgetHint is string && data.budgetHint.size() <= 60 &&
+             data.highlight is string && data.highlight.size() <= 300 &&
+             data.coverKey in ['mountains', 'coast', 'hero'] &&
+             data.photoUrl is string && data.photoUrl.size() <= 1000 &&
+             data.itinerarySteps is list && data.itinerarySteps.size() >= 0 && data.itinerarySteps.size() <= 20 &&
+             (data.itinerarySteps.size() == 0 || (data.itinerarySteps[0] is string && data.itinerarySteps[0].size() <= 300)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidCommunityPost(data) {
+      return data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+             data.authorInitials is string && data.authorInitials.size() >= 1 && data.authorInitials.size() <= 4 &&
+             data.destinationTag is string && data.destinationTag.size() >= 1 && data.destinationTag.size() <= 40 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 500 &&
+             (!('seenByUids' in data) || (data.seenByUids is list && data.seenByUids.size() <= 500)) &&
+             (!('seenByEntries' in data) || (data.seenByEntries is list && data.seenByEntries.size() <= 500)) &&
+             (!('edited' in data) || data.edited is bool) &&
+             (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
+             (!('replyToAuthorName' in data) || (data.replyToAuthorName is string && data.replyToAuthorName.size() <= 80)) &&
+             (!('replyToContent' in data) || (data.replyToContent is string && data.replyToContent.size() <= 300)) &&
+             (!('mentionedUserIds' in data) || (data.mentionedUserIds is list && data.mentionedUserIds.size() <= 10)) &&
+             (!('mentionedUserNames' in data) || (data.mentionedUserNames is list && data.mentionedUserNames.size() <= 10)) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
+             (!('expiresAt' in data) || (data.expiresAt is timestamp && data.expiresAt <= request.time + duration.value(26, 'h'))) &&
+             data.visibility == 'public' &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidTravelStory(data) {
+      return data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+             data.authorInitials is string && data.authorInitials.size() >= 1 && data.authorInitials.size() <= 4 &&
+             data.location is string && data.location.size() >= 1 && data.location.size() <= 80 &&
+             data.caption is string && data.caption.size() >= 1 && data.caption.size() <= 300 &&
+             data.moodTag in ['Adventure', 'Scenic', 'Food', 'Roadtrip', 'Culture'] &&
+             data.coverKey in ['mountains', 'coast', 'hero'] &&
+             (!('photoBase64' in data) || (data.photoBase64 is string && data.photoBase64.size() <= 750000)) &&
+             (!('mediaType' in data) || data.mediaType in ['photo', 'video']) &&
+             (!('videoBase64' in data) || (data.videoBase64 is string && data.videoBase64.size() <= 600000)) &&
+             (!('videoUrl' in data) || (data.videoUrl is string && data.videoUrl.size() <= 2000 && (data.videoUrl == '' || data.videoUrl.matches('^https://.*')))) &&
+             (!('videoChunkCount' in data) || (data.videoChunkCount is int && data.videoChunkCount >= 0 && data.videoChunkCount <= 20)) &&
+             (!('localVideoUri' in data) || (data.localVideoUri is string && data.localVideoUri.size() <= 400)) &&
+             (!('musicTitle' in data) || (data.musicTitle is string && data.musicTitle.size() <= 80)) &&
+             (!('musicArtist' in data) || (data.musicArtist is string && data.musicArtist.size() <= 80)) &&
+             (!('musicUri' in data) || (data.musicUri is string && data.musicUri.size() <= 2000)) &&
+             (!('musicStyle' in data) || data.musicStyle in ['vinyl', 'pill', 'card', 'lyrics', 'hidden']) &&
+             (!('musicStartMs' in data) || (data.musicStartMs is int && data.musicStartMs >= 0 && data.musicStartMs <= 3600000)) &&
+             (!('musicLyricLine' in data) || (data.musicLyricLine is string && data.musicLyricLine.size() <= 180)) &&
+             (!('musicClipDurationMs' in data) || (data.musicClipDurationMs is int && data.musicClipDurationMs >= 5000 && data.musicClipDurationMs <= 3600000)) &&
+             (!('muteOriginalAudio' in data) || data.muteOriginalAudio is bool) &&
+             (!('viewedByUids' in data) || (data.viewedByUids is list && data.viewedByUids.size() <= 500)) &&
+             (!('viewerEntries' in data) || (data.viewerEntries is list && data.viewerEntries.size() <= 500)) &&
+             (!('likedByUids' in data) || (data.likedByUids is list && data.likedByUids.size() <= 500)) &&
+             (!('likerEntries' in data) || (data.likerEntries is list && data.likerEntries.size() <= 500)) &&
+             (!('mentionedUserIds' in data) || (data.mentionedUserIds is list && data.mentionedUserIds.size() <= 15)) &&
+             (!('mentionedUserNames' in data) || (data.mentionedUserNames is list && data.mentionedUserNames.size() <= 15)) &&
+             (!('resharedFromStoryId' in data) || (data.resharedFromStoryId is string && data.resharedFromStoryId.size() <= 128)) &&
+             (!('resharedFromAuthorId' in data) || (data.resharedFromAuthorId is string && data.resharedFromAuthorId.size() <= 128)) &&
+             (!('resharedFromAuthorName' in data) || (data.resharedFromAuthorName is string && data.resharedFromAuthorName.size() <= 80)) &&
+             (!('reactionEntries' in data) || (data.reactionEntries is list && data.reactionEntries.size() <= 300)) &&
+             (!('replyEntries' in data) || (data.replyEntries is list && data.replyEntries.size() <= 200)) &&
+             data.visibility == 'public' &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.expiresAt is timestamp && data.expiresAt <= request.time + duration.value(26, 'h');
+    }
+
+    function isValidStoryUpdate(inc, ex) {
+      let changed = inc.diff(ex).affectedKeys();
+      return (
+        changed.hasOnly(['viewedByUids', 'viewerEntries']) &&
+        inc.viewedByUids is list && inc.viewedByUids.size() <= 500 &&
+        (!('viewerEntries' in inc) || (inc.viewerEntries is list && inc.viewerEntries.size() <= 500)) &&
+        (request.auth.uid in inc.viewedByUids) &&
+        (!('viewedByUids' in ex) || inc.viewedByUids.hasAll(ex.viewedByUids)) &&
+        (!('viewerEntries' in ex) || inc.viewerEntries.hasAll(ex.viewerEntries))
+      ) || (
+        changed.hasOnly(['likedByUids', 'likerEntries']) &&
+        inc.likedByUids is list && inc.likedByUids.size() <= 500 &&
+        inc.likerEntries is list && inc.likerEntries.size() <= 500 &&
+        inc.likedByUids.removeAll([request.auth.uid]) ==
+          (('likedByUids' in ex) ? ex.likedByUids.removeAll([request.auth.uid]) : []) &&
+        (
+          (
+            (request.auth.uid in inc.likedByUids) &&
+            (!('likerEntries' in ex) || inc.likerEntries.hasAll(ex.likerEntries)) &&
+            inc.likerEntries.size() <= (('likerEntries' in ex) ? ex.likerEntries.size() + 1 : 1)
+          ) || (
+            !(request.auth.uid in inc.likedByUids) &&
+            (!('likerEntries' in ex) || ex.likerEntries.hasAll(inc.likerEntries)) &&
+            inc.likerEntries.size() >= (('likerEntries' in ex) ? ex.likerEntries.size() - 1 : 0)
+          )
+        )
+      ) || (
+        changed.hasOnly(['reactionEntries']) &&
+        inc.reactionEntries is list && inc.reactionEntries.size() <= 300 &&
+        (!('reactionEntries' in ex) || inc.reactionEntries.hasAll(ex.reactionEntries)) &&
+        inc.reactionEntries.size() <= (('reactionEntries' in ex) ? ex.reactionEntries.size() + 1 : 1)
+      ) || (
+        changed.hasOnly(['replyEntries']) &&
+        inc.replyEntries is list && inc.replyEntries.size() <= 200 &&
+        (!('replyEntries' in ex) || inc.replyEntries.hasAll(ex.replyEntries)) &&
+        inc.replyEntries.size() <= (('replyEntries' in ex) ? ex.replyEntries.size() + 1 : 1)
+      ) || (
+        ex.authorId == request.auth.uid &&
+        changed.hasOnly(['musicStyle']) &&
+        inc.musicStyle in ['vinyl', 'pill', 'card', 'lyrics', 'hidden']
+      );
+    }
+
+    function isValidTripMemory(data) {
+      return data.tripId is string && data.tripId.size() >= 1 && data.tripId.size() <= 128 &&
+             data.uploadedBy is string && data.uploadedBy.size() >= 1 && data.uploadedBy.size() <= 128 &&
+             data.uploaderName is string && data.uploaderName.size() >= 1 && data.uploaderName.size() <= 80 &&
+             data.photoBase64 is string && data.photoBase64.size() >= 32 && data.photoBase64.size() <= 360000 &&
+             (!('caption' in data) || (data.caption is string && data.caption.size() <= 180)) &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isAcceptedFollowEdge(followerUid, followingUid) {
+      let edgePath = /databases/$(database)/documents/user_follows/$(followerUid + '_' + followingUid);
+      return exists(edgePath) && (!('status' in get(edgePath).data) || get(edgePath).data.status == 'accepted');
+    }
+
+    function isMutualFollowers(uidA, uidB) {
+      return uidA != uidB && isAcceptedFollowEdge(uidA, uidB) && isAcceptedFollowEdge(uidB, uidA);
+    }
+
+    function isValidDirectChat(data) {
+      return data.participantUids is list && data.participantUids.size() == 2 &&
+             data.participantUids[0] is string && data.participantUids[0].size() >= 1 && data.participantUids[0].size() <= 128 &&
+             data.participantUids[1] is string && data.participantUids[1].size() >= 1 && data.participantUids[1].size() <= 128 &&
+             data.participantUids[0] < data.participantUids[1] &&
+             data.participantNames is map && data.participantNames.size() <= 4 &&
+             data.lastMessage is string && data.lastMessage.size() <= 1000 &&
+             data.lastSenderUid is string && data.lastSenderUid.size() <= 128 &&
+             data.lastSenderName is string && data.lastSenderName.size() <= 80 &&
+             (!('lastMessageAt' in data) || (data.lastMessageAt is timestamp && data.lastMessageAt <= request.time)) &&
+             (!('unreadByUids' in data) || (data.unreadByUids is list && data.unreadByUids.size() <= 2)) &&
+             (!('readAtByUid' in data) || (data.readAtByUid is map && data.readAtByUid.size() <= 2)) &&
+             (!('clearedAtByUid' in data) || (data.clearedAtByUid is map && data.clearedAtByUid.size() <= 2)) &&
+             (!('hiddenForUids' in data) || (data.hiddenForUids is list && data.hiddenForUids.size() <= 2)) &&
+             (!('typingByUid' in data) || (data.typingByUid is map && data.typingByUid.size() <= 2)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDirectChatReadReceiptCreate(data) {
+      return !('readAtByUid' in data) || (
+        data.readAtByUid is map &&
+        data.readAtByUid.keys().hasOnly([request.auth.uid]) &&
+        data.readAtByUid[request.auth.uid] is timestamp &&
+        data.readAtByUid[request.auth.uid] <= request.time
+      );
+    }
+
+    function isValidDirectChatReadReceiptUpdate(newData, oldData) {
+      return !('readAtByUid' in newData.diff(oldData).affectedKeys()) || (
+        newData.readAtByUid is map &&
+        newData.readAtByUid.size() <= 2 &&
+        (request.auth.uid in newData.readAtByUid) &&
+        newData.readAtByUid[request.auth.uid] is timestamp &&
+        newData.readAtByUid[request.auth.uid] <= request.time &&
+        (
+          !('readAtByUid' in oldData)
+            ? newData.readAtByUid.keys().hasOnly([request.auth.uid])
+            : newData.readAtByUid.diff(oldData.readAtByUid).affectedKeys().hasOnly([request.auth.uid])
+        )
+      );
+    }
+
+    function isValidDirectChatClearedAtUpdate(newData, oldData) {
+      return !('clearedAtByUid' in newData.diff(oldData).affectedKeys()) || (
+        newData.clearedAtByUid is map &&
+        newData.clearedAtByUid.size() <= 2 &&
+        (request.auth.uid in newData.clearedAtByUid) &&
+        newData.clearedAtByUid[request.auth.uid] is timestamp &&
+        newData.clearedAtByUid[request.auth.uid] <= request.time &&
+        (
+          !('clearedAtByUid' in oldData)
+            ? newData.clearedAtByUid.keys().hasOnly([request.auth.uid])
+            : newData.clearedAtByUid.diff(oldData.clearedAtByUid).affectedKeys().hasOnly([request.auth.uid])
+        )
+      );
+    }
+
+    function isValidDirectChatHiddenUpdate(newData, oldData) {
+      return !('hiddenForUids' in newData.diff(oldData).affectedKeys()) || (
+        newData.hiddenForUids is list &&
+        newData.hiddenForUids.size() <= 2 &&
+        (
+          newData.hiddenForUids.removeAll([request.auth.uid]) ==
+            (('hiddenForUids' in oldData) ? oldData.hiddenForUids.removeAll([request.auth.uid]) : []) ||
+          (
+            newData.hiddenForUids.size() == 0 &&
+            newData.lastSenderUid == request.auth.uid &&
+            ('lastMessageAt' in newData.diff(oldData).affectedKeys())
+          )
+        )
+      );
+    }
+
+    function isValidDirectChatTypingUpdate(newData, oldData) {
+      return !('typingByUid' in newData.diff(oldData).affectedKeys()) || (
+        newData.typingByUid is map &&
+        newData.typingByUid.size() <= 2 &&
+        (
+          !('typingByUid' in oldData)
+            ? newData.typingByUid.keys().hasOnly([request.auth.uid])
+            : newData.typingByUid.diff(oldData.typingByUid).affectedKeys().hasOnly([request.auth.uid])
+        ) &&
+        (
+          !(request.auth.uid in newData.typingByUid) ||
+          (newData.typingByUid[request.auth.uid] is timestamp && newData.typingByUid[request.auth.uid] <= request.time)
+        )
+      );
+    }
+
+    function isValidDirectMessage(data) {
+      return data.chatId is string && data.chatId.size() >= 4 && data.chatId.size() <= 265 &&
+             data.participantUids is list && data.participantUids.size() == 2 &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+             (!('storyRefId' in data) || (data.storyRefId is string && data.storyRefId.size() <= 128)) &&
+             (!('storyRefCaption' in data) || (data.storyRefCaption is string && data.storyRefCaption.size() <= 180)) &&
+             (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
+             (!('replyToSenderName' in data) || (data.replyToSenderName is string && data.replyToSenderName.size() <= 80)) &&
+             (!('replyToContent' in data) || (data.replyToContent is string && data.replyToContent.size() <= 300)) &&
+             (!('edited' in data) || data.edited is bool) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
+             (!('deletedForUids' in data) || (data.deletedForUids is list && data.deletedForUids.size() <= 2)) &&
+             (!('deletedForEveryone' in data) || data.deletedForEveryone is bool) &&
+             (!('deletedAt' in data) || (data.deletedAt is timestamp && data.deletedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidFeedback(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 80 &&
+             data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+             data.category in ['UI & Design', 'Trip Tools', 'Chat & Sync', 'Feature Request', 'Bug Report'] &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+             data.visibility == 'public' &&
+             (!('ownerReply' in data) || (data.ownerReply is string && data.ownerReply.size() <= 500)) &&
+             (!('ownerReplyAuthor' in data) || (data.ownerReplyAuthor is string && data.ownerReplyAuthor.size() <= 80)) &&
+             (!('ownerReplyStatus' in data) || data.ownerReplyStatus in ['Pending', 'In Progress', 'Resolved']) &&
+             (!('ownerRepliedAt' in data) || (data.ownerRepliedAt is timestamp && data.ownerRepliedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidAppReleaseConfig(data) {
+      return data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 1000000 &&
+             data.latestVersionName is string && data.latestVersionName.size() >= 1 && data.latestVersionName.size() <= 40 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.message is string && data.message.size() >= 1 && data.message.size() <= 500 &&
+             (!('whatsNew' in data) || (data.whatsNew is string && data.whatsNew.size() <= 600)) &&
+             (!('updateUrl' in data) || (data.updateUrl is string && data.updateUrl.size() <= 500 && (data.updateUrl == '' || data.updateUrl.matches('^https?://.*')))) &&
+             data.forceUpdate is bool &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 80 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDataStorePolicy(data) {
+      return data.policyVersion is string && data.policyVersion.size() >= 1 && data.policyVersion.size() <= 40 &&
+             data.maxProfileDocSizeMb is number && data.maxProfileDocSizeMb >= 0.5 && data.maxProfileDocSizeMb <= 10.0 &&
+             data.maxDocsPerProfile is int && data.maxDocsPerProfile >= 1 && data.maxDocsPerProfile <= 50 &&
+             data.storyRetentionHours is int && data.storyRetentionHours >= 6 && data.storyRetentionHours <= 168 &&
+             data.communityPostRetentionHours is int && data.communityPostRetentionHours >= 6 && data.communityPostRetentionHours <= 720 &&
+             data.storageWarningThresholdMb is int && data.storageWarningThresholdMb >= 50 && data.storageWarningThresholdMb <= 10240 &&
+             data.autoCleanExpiredMedia is bool &&
+             data.enforceStrictCompression is bool &&
+             data.policySummary is string && data.policySummary.size() >= 1 && data.policySummary.size() <= 1200 &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 80 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminRuntimeControls(data) {
+      return data.maintenanceMode is bool &&
+             data.maintenanceMessage is string && data.maintenanceMessage.size() <= 300 &&
+             data.storiesEnabled is bool &&
+             data.communityLoungeEnabled is bool &&
+             data.directChatEnabled is bool &&
+             data.newTripsEnabled is bool &&
+             data.broadcastEnabled is bool &&
+             data.broadcastLevel in ['info', 'feature', 'warning', 'promo'] &&
+             data.broadcastTitle is string && data.broadcastTitle.size() <= 80 &&
+             data.broadcastMessage is string && data.broadcastMessage.size() <= 280 &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 80 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminAuditLog(data) {
+      return data.actionType in ['DATA_POLICY', 'RUNTIME_CONTROL', 'REPORT_MODERATED', 'CONTENT_REMOVED', 'CLEANUP_SWEEP', 'RELEASE_PUBLISHED', 'TEAM_ACCESS'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.details is string && data.details.size() <= 300 &&
+             data.actorAlias is string && data.actorAlias.size() >= 1 && data.actorAlias.size() <= 80 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidAdminTeamMember(data, emailKey) {
+      return isValidTeamEmailKey(emailKey) &&
+             emailKey != 'traom.official@gmail.com' &&
+             data.email is string && data.email == emailKey &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.role in ['CO_ADMIN', 'MODERATOR', 'ANALYST'] &&
+             data.active is bool &&
+             (!('note' in data) || (data.note is string && data.note.size() <= 160)) &&
+             data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 80 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWalletTransaction(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.txType in ['TOP_UP', 'WALLET_PAY', 'DIRECT_PAY', 'SETTLEMENT'] &&
+             data.paymentChannel in ['SHARED_POOL', 'UPI_GATEWAY', 'CASH_LOG'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.category in ['Pool', 'Stay', 'Food', 'Travel', 'Activity', 'Settlement', 'Other'] &&
+             data.amount is number && data.amount > 0 && data.amount <= 100000000 &&
+             data.currency in ['INR', 'USD', 'EUR'] &&
+             data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80 &&
+             data.payeeName is string && data.payeeName.size() >= 1 && data.payeeName.size() <= 80 &&
+             (!('payeeUpiId' in data) || (data.payeeUpiId is string && data.payeeUpiId.size() <= 100)) &&
+             (!('counterpartyUid' in data) || (data.counterpartyUid is string && data.counterpartyUid.size() <= 128)) &&
+             data.referenceCode is string && data.referenceCode.size() >= 4 && data.referenceCode.size() <= 40 &&
+             (!('upiTxnId' in data) || (data.upiTxnId is string && data.upiTxnId.size() <= 80)) &&
+             (!('verificationSource' in data) || data.verificationSource in ['UPI_APP_VERIFIED', 'UTR_RECORDED', 'SELF_LOGGED', 'SHARED_POOL']) &&
+             (!('linkedExpenseId' in data) || (data.linkedExpenseId is string && data.linkedExpenseId.size() <= 128)) &&
+             data.status in ['COMPLETED', 'PENDING'] &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidMemberUpi(data) {
+      return data.tripId is string && isValidId(data.tripId) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.upiId is string && data.upiId.size() >= 3 && data.upiId.size() <= 100 &&
+             isValidBoundedStringList(data.memberUids, 1, 500) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidUserFollow(data) {
+      return data.followerUid is string && data.followerUid.size() >= 1 && data.followerUid.size() <= 128 &&
+             data.followingUid is string && data.followingUid.size() >= 1 && data.followingUid.size() <= 128 &&
+             data.followerUid != data.followingUid &&
+             data.followerName is string && data.followerName.size() >= 1 && data.followerName.size() <= 80 &&
+             data.followingName is string && data.followingName.size() >= 1 && data.followingName.size() <= 80 &&
+             (!('status' in data) || data.status in ['pending', 'accepted']) &&
+             (!('updatedAt' in data) || (data.updatedAt is timestamp && data.updatedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // 4. Collection Rules
+
+    // Private User Profile (PII isolated to owner)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'name', 'email', 'avatarInitials', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'name', 'traomId', 'email', 'phone', 'age', 'gender', 'featuredDestination', 'featuredPhotoUrl', 'avatarInitials', 'status', 'photoBase64', 'coverPhotoBase64', 'upiId', 'emergencyContact', 'travelStyles', 'fcmToken', 'communityBanUntilMillis', 'blockedUids', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming()) &&
+                       isValidTraomIdCreate(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       (
+                         isValidTraomIdBackfill(existing(), incoming(), userId) ||
+                         (request.auth.uid == userId &&
+                          isValidUserProfile(incoming()) &&
+                          isValidTraomIdUpdate(existing(), incoming()) &&
+                          incoming().uid == existing().uid &&
+                          incoming().createdAt == existing().createdAt &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'traomId', 'email', 'phone', 'age', 'gender', 'featuredDestination', 'featuredPhotoUrl', 'avatarInitials', 'status', 'photoBase64', 'coverPhotoBase64', 'upiId', 'emergencyContact', 'travelStyles', 'fcmToken', 'communityBanUntilMillis', 'blockedUids', 'updatedAt']) &&
+                          (!('communityBanUntilMillis' in incoming().diff(existing()).affectedKeys()) ||
+                           !('communityBanUntilMillis' in existing()) ||
+                           existing().communityBanUntilMillis <= request.time.toMillis() ||
+                           incoming().communityBanUntilMillis >= existing().communityBanUntilMillis))
+                       );
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+      // Saved Budget Estimates (Owner-scoped subcollection)
+      match /budget_estimates/{estimateId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(estimateId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(estimateId) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'title', 'destination', 'days', 'travelersCount', 'transportCost', 'stayPerNight', 'foodPerDay', 'activitiesCost', 'bufferPercent', 'currency', 'totalCost', 'perPersonCost', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'destination', 'days', 'travelersCount', 'transportCost', 'stayPerNight', 'foodPerDay', 'activitiesCost', 'bufferPercent', 'currency', 'totalCost', 'perPersonCost', 'createdAt', 'updatedAt']) &&
+                         isValidBudgetEstimate(incoming());
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(estimateId) &&
+                         request.auth.uid == userId &&
+                         isValidBudgetEstimate(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'destination', 'days', 'travelersCount', 'transportCost', 'stayPerNight', 'foodPerDay', 'activitiesCost', 'bufferPercent', 'currency', 'totalCost', 'perPersonCost', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(estimateId) && request.auth.uid == userId;
+      }
+
+      // Saved Explore Itineraries (Owner-scoped subcollection)
+      match /saved_itineraries/{itineraryId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(itineraryId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(itineraryId) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'placeName', 'region', 'bestSeason', 'budgetHint', 'highlight', 'coverKey', 'photoUrl', 'itinerarySteps', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'placeName', 'region', 'bestSeason', 'budgetHint', 'highlight', 'coverKey', 'photoUrl', 'itinerarySteps', 'createdAt']) &&
+                         isValidSavedItinerary(incoming());
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(itineraryId) &&
+                         request.auth.uid == userId &&
+                         isValidSavedItinerary(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt;
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(itineraryId) && request.auth.uid == userId;
+      }
+    }
+
+    // Non-PII Public Traveler Badges for group invitation picker
+    match /travelers/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (canAccessAdminAnalytics() || request.auth.uid == userId || (resource != null && existing().discoverable == true));
+      allow list: if isSignedIn() && (canAccessAdminAnalytics() || existing().discoverable == true);
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().keys().hasAll(['uid', 'name', 'avatarInitials', 'status', 'discoverable', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'name', 'traomId', 'avatarInitials', 'status', 'photoBase64', 'coverPhotoBase64', 'featuredDestination', 'discoverable', 'isOnline', 'lastActiveAt', 'createdAt', 'updatedAt']) &&
+                       isValidTravelerBadge(incoming()) &&
+                       isValidTraomIdCreate(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       (
+                         isValidTraomIdBackfill(existing(), incoming(), userId) ||
+                         (request.auth.uid == userId &&
+                          isValidTravelerBadge(incoming()) &&
+                          isValidTraomIdUpdate(existing(), incoming()) &&
+                          incoming().uid == existing().uid &&
+                          incoming().createdAt == existing().createdAt &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'traomId', 'avatarInitials', 'status', 'photoBase64', 'coverPhotoBase64', 'featuredDestination', 'discoverable', 'isOnline', 'lastActiveAt', 'updatedAt']))
+                       );
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Invite Code Index (Get-only by exact invite code)
+    match /trip_invites/{inviteCode} {
+      allow get: if isSignedIn() && inviteCode.matches('^[A-Z0-9]{4,16}$');
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       inviteCode.matches('^[A-Z0-9]{4,16}$') &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().inviteCode == inviteCode &&
+                       incoming().keys().hasAll(['inviteCode', 'tripId', 'tripName', 'destination', 'createdBy', 'createdAt']) &&
+                       incoming().keys().hasOnly(['inviteCode', 'tripId', 'tripName', 'destination', 'createdBy', 'createdAt']) &&
+                       isValidTripInvite(incoming());
+      allow update: if false;
+      allow delete: if isSignedIn() &&
+                       inviteCode.matches('^[A-Z0-9]{4,16}$') &&
+                       (resource == null ||
+                        existing().createdBy == request.auth.uid ||
+                        (exists(/databases/$(database)/documents/trips/$(existing().tripId)) &&
+                         get(/databases/$(database)/documents/trips/$(existing().tripId)).data.createdBy == request.auth.uid));
+    }
+
+    // Explicit 3rd-Party Trip Invitations (Must be Accepted or Declined by Recipient)
+    match /trip_invitations/{invitationId} {
+      allow get: if isSignedIn() && isValidId(invitationId) &&
+                    (resource == null ||
+                     existing().recipientUid == request.auth.uid ||
+                     existing().senderUid == request.auth.uid ||
+                     (exists(/databases/$(database)/documents/trips/$(existing().tripId)) &&
+                      (request.auth.uid in get(/databases/$(database)/documents/trips/$(existing().tripId)).data.memberUids)));
+      allow list: if isSignedIn() &&
+                     (existing().recipientUid == request.auth.uid ||
+                      existing().senderUid == request.auth.uid ||
+                      isTripMember(existing().tripId));
+      allow create: if isSignedIn() &&
+                       isValidId(invitationId) &&
+                       isValidPendingTripInvite(incoming()) &&
+                       incoming().senderUid == request.auth.uid &&
+                       incoming().recipientUid != request.auth.uid &&
+                       incoming().status == 'pending' &&
+                       invitationId == incoming().tripId + '_' + incoming().recipientUid &&
+                       incoming().keys().hasAll(['tripId', 'tripName', 'destination', 'startDate', 'endDate', 'tripType', 'senderUid', 'senderName', 'recipientUid', 'recipientName', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['tripId', 'tripName', 'destination', 'startDate', 'endDate', 'tripType', 'senderUid', 'senderName', 'recipientUid', 'recipientName', 'status', 'createdAt', 'updatedAt']) &&
+                       existsAfter(/databases/$(database)/documents/trips/$(incoming().tripId)) &&
+                       (request.auth.uid in getAfter(/databases/$(database)/documents/trips/$(incoming().tripId)).data.memberUids);
+      allow update: if isSignedIn() &&
+                       isValidId(invitationId) &&
+                       isValidPendingTripInvite(incoming()) &&
+                       incoming().tripId == existing().tripId &&
+                       incoming().recipientUid == existing().recipientUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (existing().recipientUid == request.auth.uid &&
+                          existing().status == 'pending' &&
+                          incoming().status in ['accepted', 'declined'] &&
+                          incoming().senderUid == existing().senderUid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
+                         (incoming().senderUid == request.auth.uid &&
+                          incoming().recipientUid != request.auth.uid &&
+                          incoming().status == 'pending' &&
+                          exists(/databases/$(database)/documents/trips/$(existing().tripId)) &&
+                          (request.auth.uid in get(/databases/$(database)/documents/trips/$(existing().tripId)).data.memberUids) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['tripName', 'destination', 'startDate', 'endDate', 'tripType', 'senderUid', 'senderName', 'recipientName', 'status', 'updatedAt']))
+                       );
+      allow delete: if isSignedIn() && isValidId(invitationId) &&
+                       (resource == null ||
+                        existing().senderUid == request.auth.uid ||
+                        existing().recipientUid == request.auth.uid ||
+                        isTripAdmin(existing().tripId));
+    }
+
+    // Group Trips
+    match /trips/{tripId} {
+      allow get: if isSignedIn() && isValidId(tripId) && (resource == null || canAccessAdminAnalytics() || (request.auth.uid in existing().memberUids));
+      allow list: if isSignedIn() && (canAccessAdminAnalytics() || (request.auth.uid in existing().memberUids));
+      allow create: if isSignedIn() &&
+                       isValidId(tripId) &&
+                       incoming().createdBy == request.auth.uid &&
+                       (request.auth.uid in incoming().memberUids) &&
+                       (!('adminUids' in incoming()) || (request.auth.uid in incoming().adminUids)) &&
+                       incoming().status == 'active' &&
+                       incoming().keys().hasAll(['name', 'destination', 'startDate', 'endDate', 'tripType', 'currency', 'coverKey', 'createdBy', 'memberUids', 'shareLiveLocation', 'adminOnlyChat', 'status', 'estimatedBudget', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['name', 'destination', 'startDate', 'endDate', 'tripType', 'currency', 'coverKey', 'photoBase64', 'createdBy', 'inviteCode', 'memberUids', 'adminUids', 'shareLiveLocation', 'adminOnlyChat', 'status', 'estimatedBudget', 'pinnedItinerarySteps', 'sharedAlbumUrl', 'createdAt', 'updatedAt']) &&
+                       isValidTrip(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(tripId) &&
+                       isValidTrip(incoming()) &&
+                       canUpdateTrip(tripId, existing(), incoming());
+      allow delete: if isSignedIn() && isValidId(tripId) &&
+                       (resource == null || existing().createdBy == request.auth.uid);
+
+      // Trip Realtime Group Chat Messages
+      match /messages/{messageId} {
+        allow get: if isValidId(tripId) && isValidId(messageId) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(messageId) &&
+                         isValidTripMessage(incoming()) &&
+                         incoming().tripId == tripId &&
+                         incoming().senderId == request.auth.uid &&
+                         (request.auth.uid in incoming().memberUids) &&
+                         incoming().keys().hasAll(['tripId', 'senderId', 'senderName', 'senderInitials', 'content', 'messageType', 'memberUids', 'createdAt']) &&
+                         incoming().keys().hasOnly(['tripId', 'senderId', 'senderName', 'senderInitials', 'content', 'messageType', 'memberUids', 'seenByUids', 'seenByEntries', 'edited', 'replyToId', 'replyToSenderName', 'replyToContent', 'pollOptions', 'pollVotes', 'createdAt', 'updatedAt']) &&
+                         isTripMember(tripId) &&
+                         (!get(/databases/$(database)/documents/trips/$(tripId)).data.adminOnlyChat ||
+                          isTripAdmin(tripId));
+        allow update: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(messageId) &&
+                         isValidTripMessage(incoming()) &&
+                         isTripMember(tripId) &&
+                         incoming().tripId == existing().tripId &&
+                         incoming().senderId == existing().senderId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (incoming().content == existing().content &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['seenByUids', 'seenByEntries']) &&
+                            (request.auth.uid in incoming().seenByUids) &&
+                            (!('seenByUids' in existing()) || incoming().seenByUids.hasAll(existing().seenByUids)) &&
+                            (!('seenByEntries' in existing()) || incoming().seenByEntries.hasAll(existing().seenByEntries))) ||
+                           (existing().messageType == 'poll' &&
+                            incoming().messageType == 'poll' &&
+                            incoming().content == existing().content &&
+                            incoming().pollOptions == existing().pollOptions &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['pollVotes', 'updatedAt'])) ||
+                           (existing().senderId == request.auth.uid &&
+                            existing().messageType == 'text' &&
+                            incoming().messageType == existing().messageType &&
+                            incoming().edited == true &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'edited', 'updatedAt']))
+                         );
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(messageId) &&
+                         (resource == null || existing().senderId == request.auth.uid || isTripAdmin(tripId));
+      }
+
+      // Trip Shared Expenses & Split Ledger
+      match /expenses/{expenseId} {
+        allow get: if isValidId(tripId) && isValidId(expenseId) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(expenseId) &&
+                         isValidExpense(incoming()) &&
+                         incoming().tripId == tripId &&
+                         incoming().createdBy == request.auth.uid &&
+                         (request.auth.uid in incoming().memberUids) &&
+                         incoming().keys().hasAll(['tripId', 'title', 'category', 'amount', 'currency', 'paidByUid', 'paidByName', 'splitAmongUids', 'settledByUids', 'memberUids', 'createdBy', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['tripId', 'title', 'category', 'amount', 'currency', 'paidByUid', 'paidByName', 'splitAmongUids', 'settledByUids', 'memberUids', 'createdBy', 'receiptBase64', 'linkedTxId', 'createdAt', 'updatedAt']) &&
+                         isTripMember(tripId);
+        allow update: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(expenseId) &&
+                         isValidExpense(incoming()) &&
+                         isTripMember(tripId) &&
+                         incoming().tripId == existing().tripId &&
+                         incoming().createdBy == existing().createdBy &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           ((existing().createdBy == request.auth.uid || isTripAdmin(tripId)) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'currency', 'paidByUid', 'paidByName', 'splitAmongUids', 'settledByUids', 'memberUids', 'receiptBase64', 'updatedAt'])) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['settledByUids', 'updatedAt'])
+                         );
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(expenseId) &&
+                         (resource == null || existing().createdBy == request.auth.uid || isTripAdmin(tripId));
+      }
+
+      // Trip Live Locations
+      match /locations/{memberUid} {
+        allow get: if isValidId(tripId) && isValidId(memberUid) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(memberUid) &&
+                         request.auth.uid == memberUid &&
+                         isValidLiveLocation(incoming()) &&
+                         incoming().tripId == tripId &&
+                         incoming().uid == request.auth.uid &&
+                         (request.auth.uid in incoming().memberUids) &&
+                         incoming().keys().hasAll(['tripId', 'uid', 'displayName', 'latitude', 'longitude', 'accuracyMeters', 'isSharing', 'memberUids', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['tripId', 'uid', 'displayName', 'latitude', 'longitude', 'accuracyMeters', 'isSharing', 'memberUids', 'updatedAt']) &&
+                         isTripMember(tripId) &&
+                         (incoming().isSharing == false ||
+                          (get(/databases/$(database)/documents/trips/$(tripId)).data.status != 'completed' &&
+                           get(/databases/$(database)/documents/trips/$(tripId)).data.shareLiveLocation == true));
+        allow update: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(memberUid) &&
+                         isValidLiveLocation(incoming()) &&
+                         incoming().tripId == existing().tripId &&
+                         incoming().uid == existing().uid &&
+                         exists(/databases/$(database)/documents/trips/$(tripId)) &&
+                         (
+                           (request.auth.uid == memberUid &&
+                            (request.auth.uid in incoming().memberUids) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'latitude', 'longitude', 'accuracyMeters', 'isSharing', 'memberUids', 'updatedAt']) &&
+                            (incoming().isSharing == false ||
+                             (get(/databases/$(database)/documents/trips/$(tripId)).data.status != 'completed' &&
+                              get(/databases/$(database)/documents/trips/$(tripId)).data.shareLiveLocation == true))) ||
+                           (isTripAdmin(tripId) &&
+                            incoming().isSharing == false &&
+                            incoming().displayName == existing().displayName &&
+                            incoming().latitude == existing().latitude &&
+                            incoming().longitude == existing().longitude &&
+                            incoming().accuracyMeters == existing().accuracyMeters &&
+                            incoming().memberUids == existing().memberUids &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['isSharing', 'updatedAt']))
+                         );
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(memberUid) &&
+                         (resource == null || request.auth.uid == memberUid || isTripAdmin(tripId));
+      }
+
+      // Trip Live Location Ping Requests (Any active member can nudge an offline member to turn on live GPS)
+      match /location_requests/{targetUid} {
+        allow get: if isValidId(tripId) && isValidId(targetUid) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create, update: if isSignedIn() &&
+                                 isValidId(tripId) &&
+                                 isValidId(targetUid) &&
+                                 isTripMember(tripId) &&
+                                 isValidLocationRequest(incoming()) &&
+                                 incoming().tripId == tripId &&
+                                 incoming().requesterUid == request.auth.uid &&
+                                 incoming().targetUid == targetUid &&
+                                 targetUid != request.auth.uid &&
+                                 (request.auth.uid in incoming().memberUids) &&
+                                 (targetUid in get(/databases/$(database)/documents/trips/$(tripId)).data.memberUids) &&
+                                 get(/databases/$(database)/documents/trips/$(tripId)).data.status != 'completed' &&
+                                 incoming().keys().hasAll(['tripId', 'tripName', 'requesterUid', 'requesterName', 'targetUid', 'targetName', 'memberUids', 'createdAt', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['tripId', 'tripName', 'requesterUid', 'requesterName', 'targetUid', 'targetName', 'memberUids', 'createdAt', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(targetUid) &&
+                         isTripMember(tripId) &&
+                         (resource == null ||
+                          request.auth.uid == targetUid ||
+                          existing().requesterUid == request.auth.uid ||
+                          isTripAdmin(tripId));
+      }
+
+      // Trip Shared Wallet Audit Ledger
+      match /wallet_transactions/{txId} {
+        allow get: if isValidId(tripId) && isValidId(txId) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(txId) &&
+                         isValidWalletTransaction(incoming()) &&
+                         incoming().tripId == tripId &&
+                         incoming().actorUid == request.auth.uid &&
+                         (request.auth.uid in incoming().memberUids) &&
+                         incoming().keys().hasAll(['tripId', 'txType', 'paymentChannel', 'title', 'category', 'amount', 'currency', 'actorUid', 'actorName', 'payeeName', 'referenceCode', 'status', 'memberUids', 'createdAt']) &&
+                         incoming().keys().hasOnly(['tripId', 'txType', 'paymentChannel', 'title', 'category', 'amount', 'currency', 'actorUid', 'actorName', 'payeeName', 'payeeUpiId', 'counterpartyUid', 'referenceCode', 'upiTxnId', 'verificationSource', 'linkedExpenseId', 'status', 'memberUids', 'createdAt']) &&
+                         isTripMember(tripId);
+        allow update: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(txId) &&
+                         isValidWalletTransaction(incoming()) &&
+                         isTripMember(tripId) &&
+                         (existing().actorUid == request.auth.uid || isTripAdmin(tripId)) &&
+                         incoming().tripId == existing().tripId &&
+                         incoming().actorUid == existing().actorUid &&
+                         incoming().txType == existing().txType &&
+                         incoming().referenceCode == existing().referenceCode &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount']);
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(txId) &&
+                         (resource == null || existing().actorUid == request.auth.uid || isTripAdmin(tripId));
+      }
+
+      // Curated Shared Trip Memories (Hybrid Option 1: max 10 in-app highlights, member-scoped)
+      match /memories/{memoryId} {
+        allow get: if isValidId(tripId) && isValidId(memoryId) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(memoryId) &&
+                         isTripMember(tripId) &&
+                         isValidTripMemory(incoming()) &&
+                         incoming().tripId == tripId &&
+                         incoming().uploadedBy == request.auth.uid &&
+                         (request.auth.uid in incoming().memberUids) &&
+                         incoming().keys().hasAll(['tripId', 'uploadedBy', 'uploaderName', 'photoBase64', 'memberUids', 'createdAt']) &&
+                         incoming().keys().hasOnly(['tripId', 'uploadedBy', 'uploaderName', 'photoBase64', 'caption', 'memberUids', 'createdAt']);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(memoryId) &&
+                         (resource == null || existing().uploadedBy == request.auth.uid || isTripAdmin(tripId));
+      }
+
+      // Trip-Private Member UPI IDs (Visible strictly to active trip crew for 1-tap Settle Dues)
+      match /member_upi/{memberUid} {
+        allow get: if isValidId(tripId) && isValidId(memberUid) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create, update: if isSignedIn() &&
+                                 isValidId(tripId) &&
+                                 isValidId(memberUid) &&
+                                 request.auth.uid == memberUid &&
+                                 isTripMember(tripId) &&
+                                 isValidMemberUpi(incoming()) &&
+                                 incoming().tripId == tripId &&
+                                 incoming().uid == request.auth.uid &&
+                                 (request.auth.uid in incoming().memberUids) &&
+                                 incoming().keys().hasAll(['tripId', 'uid', 'displayName', 'upiId', 'memberUids', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['tripId', 'uid', 'displayName', 'upiId', 'memberUids', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(memberUid) &&
+                         (resource == null || request.auth.uid == memberUid || isTripAdmin(tripId));
+      }
+
+      // Trip Collaborative Packing Checklist
+      match /packing_items/{itemId} {
+        allow get: if isValidId(tripId) && isValidId(itemId) && isTripMember(tripId);
+        allow list: if isValidId(tripId) && isTripMember(tripId);
+        allow create: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(itemId) &&
+                         isTripMember(tripId) &&
+                         isValidPackingItem(incoming()) &&
+                         incoming().tripId == tripId &&
+                         incoming().createdBy == request.auth.uid &&
+                         (request.auth.uid in incoming().memberUids) &&
+                         incoming().keys().hasAll(['tripId', 'title', 'category', 'packed', 'createdBy', 'memberUids', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['tripId', 'title', 'category', 'packed', 'assignedToUid', 'assignedToName', 'createdBy', 'memberUids', 'createdAt', 'updatedAt']);
+        allow update: if isSignedIn() &&
+                         isValidId(tripId) &&
+                         isValidId(itemId) &&
+                         isTripMember(tripId) &&
+                         isValidPackingItem(incoming()) &&
+                         incoming().tripId == existing().tripId &&
+                         incoming().createdBy == existing().createdBy &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'packed', 'assignedToUid', 'assignedToName', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(tripId) && isValidId(itemId) &&
+                         isTripMember(tripId) &&
+                         (resource == null || existing().createdBy == request.auth.uid || isTripAdmin(tripId));
+      }
+    }
+
+    // Community Travel Lounge (24-hour disappearing messages)
+    match /community_posts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId) && existing().visibility == 'public';
+      allow list: if isSignedIn() && existing().visibility == 'public';
+      allow create: if isSignedIn() &&
+                       isValidId(postId) &&
+                       incoming().authorId == request.auth.uid &&
+                       incoming().visibility == 'public' &&
+                       incoming().keys().hasAll(['authorId', 'authorName', 'authorInitials', 'destinationTag', 'content', 'visibility', 'createdAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorInitials', 'destinationTag', 'content', 'seenByUids', 'seenByEntries', 'edited', 'replyToId', 'replyToAuthorName', 'replyToContent', 'mentionedUserIds', 'mentionedUserNames', 'visibility', 'createdAt', 'updatedAt', 'expiresAt']) &&
+                       isValidCommunityPost(incoming()) &&
+                       isNotCommunityBanned();
+      allow update: if isSignedIn() &&
+                       isValidId(postId) &&
+                       existing().visibility == 'public' &&
+                       isValidCommunityPost(incoming()) &&
+                       incoming().authorId == existing().authorId &&
+                       incoming().createdAt == existing().createdAt &&
+                       ((!('expiresAt' in incoming()) && !('expiresAt' in existing())) ||
+                        ('expiresAt' in incoming() && 'expiresAt' in existing() && incoming().expiresAt == existing().expiresAt)) &&
+                       (
+                         (incoming().content == existing().content &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['seenByUids', 'seenByEntries']) &&
+                          (request.auth.uid in incoming().seenByUids) &&
+                          (!('seenByUids' in existing()) || incoming().seenByUids.hasAll(existing().seenByUids)) &&
+                          (!('seenByEntries' in existing()) || incoming().seenByEntries.hasAll(existing().seenByEntries))) ||
+                         (existing().authorId == request.auth.uid &&
+                          isNotCommunityBanned() &&
+                          incoming().visibility == existing().visibility &&
+                          incoming().edited == true &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['destinationTag', 'content', 'mentionedUserIds', 'mentionedUserNames', 'edited', 'updatedAt']))
+                       );
+      allow delete: if isSignedIn() && isValidId(postId) &&
+                       (resource == null ||
+                        existing().authorId == request.auth.uid ||
+                        canModerateAdminContent() ||
+                        (existing().visibility == 'public' &&
+                         (('expiresAt' in existing() && existing().expiresAt <= request.time) ||
+                          existing().createdAt <= request.time - duration.value(24, 'h'))));
+    }
+
+    // Public Travel Stories (24-hour TTL, Photo/Video + Music, Viewer tracking & Likes)
+    match /travel_stories/{storyId} {
+      allow get: if isSignedIn() && isValidId(storyId) && existing().visibility == 'public';
+      allow list: if isSignedIn() && existing().visibility == 'public';
+      allow create: if isSignedIn() &&
+                       isValidId(storyId) &&
+                       incoming().authorId == request.auth.uid &&
+                       incoming().visibility == 'public' &&
+                       incoming().keys().hasAll(['authorId', 'authorName', 'authorInitials', 'location', 'caption', 'moodTag', 'coverKey', 'visibility', 'createdAt', 'expiresAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorInitials', 'location', 'caption', 'moodTag', 'coverKey', 'photoBase64', 'mediaType', 'videoBase64', 'videoUrl', 'videoChunkCount', 'localVideoUri', 'musicTitle', 'musicArtist', 'musicUri', 'musicStyle', 'musicStartMs', 'musicLyricLine', 'musicClipDurationMs', 'muteOriginalAudio', 'viewedByUids', 'viewerEntries', 'likedByUids', 'likerEntries', 'mentionedUserIds', 'mentionedUserNames', 'resharedFromStoryId', 'resharedFromAuthorId', 'resharedFromAuthorName', 'reactionEntries', 'replyEntries', 'visibility', 'createdAt', 'expiresAt']) &&
+                       (
+                         !('resharedFromStoryId' in incoming()) ||
+                         incoming().resharedFromStoryId == '' ||
+                         (
+                           isValidId(incoming().resharedFromStoryId) &&
+                           exists(/databases/$(database)/documents/travel_stories/$(incoming().resharedFromStoryId)) &&
+                           'mentionedUserIds' in get(/databases/$(database)/documents/travel_stories/$(incoming().resharedFromStoryId)).data &&
+                           request.auth.uid in get(/databases/$(database)/documents/travel_stories/$(incoming().resharedFromStoryId)).data.mentionedUserIds &&
+                           get(/databases/$(database)/documents/travel_stories/$(incoming().resharedFromStoryId)).data.authorId != request.auth.uid &&
+                           ('resharedFromAuthorId' in incoming()) &&
+                           incoming().resharedFromAuthorId == get(/databases/$(database)/documents/travel_stories/$(incoming().resharedFromStoryId)).data.authorId
+                         )
+                       ) &&
+                       isValidTravelStory(incoming());
+      allow update: if isSignedIn() &&
+                       isValidId(storyId) &&
+                       existing().visibility == 'public' &&
+                       isValidStoryUpdate(incoming(), existing());
+      allow delete: if isSignedIn() && isValidId(storyId) &&
+                       (resource == null || existing().authorId == request.auth.uid || canModerateAdminContent());
+
+      match /video_chunks/{chunkId} {
+        allow get: if isSignedIn() && isValidId(storyId) && isValidId(chunkId);
+        allow list: if isSignedIn() && isValidId(storyId);
+        allow create: if isSignedIn() &&
+                         isValidId(storyId) &&
+                         isValidId(chunkId) &&
+                         existsAfter(/databases/$(database)/documents/travel_stories/$(storyId)) &&
+                         getAfter(/databases/$(database)/documents/travel_stories/$(storyId)).data.authorId == request.auth.uid &&
+                         incoming().chunkIndex is int && incoming().chunkIndex >= 0 && incoming().chunkIndex < 20 &&
+                         incoming().data is string && incoming().data.size() >= 1 && incoming().data.size() <= 550000 &&
+                         incoming().keys().hasAll(['chunkIndex', 'data']) &&
+                         incoming().keys().hasOnly(['chunkIndex', 'data']);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(storyId) && isValidId(chunkId) &&
+                         (resource == null ||
+                          !exists(/databases/$(database)/documents/travel_stories/$(storyId)) ||
+                          get(/databases/$(database)/documents/travel_stories/$(storyId)).data.authorId == request.auth.uid ||
+                          canModerateAdminContent());
+      }
+    }
+
+    // Public Community Feedback & Official App Owner Replies
+    match /feedback/{feedbackId} {
+      allow get: if isSignedIn() && isValidId(feedbackId) && existing().visibility == 'public';
+      allow list: if isSignedIn() && existing().visibility == 'public';
+      allow create: if isSignedIn() &&
+                       isValidId(feedbackId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().visibility == 'public' &&
+                       incoming().keys().hasAll(['userId', 'userName', 'rating', 'category', 'message', 'visibility', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'userName', 'rating', 'category', 'message', 'visibility', 'createdAt']) &&
+                       isValidFeedback(incoming());
+      allow update: if canModerateAdminContent() &&
+                       isValidId(feedbackId) &&
+                       existing().visibility == 'public' &&
+                       incoming().userId == existing().userId &&
+                       incoming().userName == existing().userName &&
+                       incoming().rating == existing().rating &&
+                       incoming().category == existing().category &&
+                       incoming().message == existing().message &&
+                       incoming().visibility == existing().visibility &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().ownerReply is string &&
+                       incoming().ownerReply.size() >= 1 &&
+                       incoming().ownerReply.size() <= 500 &&
+                       incoming().ownerRepliedAt is timestamp &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['ownerReply', 'ownerReplyAuthor', 'ownerReplyStatus', 'ownerRepliedAt']) &&
+                       isValidFeedback(incoming());
+      allow delete: if isSignedIn() && isValidId(feedbackId) &&
+                       (resource == null || existing().userId == request.auth.uid || canModerateAdminContent());
+    }
+
+    // App Config Docs (Owner & Co-Admin managed: release = public, data_policy = signed-in read, admin_controls = admin-team read)
+    match /app_config/{docId} {
+      allow get: if docId == 'release' ||
+                    (isSignedIn() && docId == 'data_policy') ||
+                    (canAccessAdminAnalytics() && docId == 'admin_controls');
+      allow list: if false;
+      allow create, update: if canManageAdminControls() && (
+                               (docId == 'release' &&
+                                incoming().keys().hasAll(['latestVersionCode', 'latestVersionName', 'title', 'message', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                                incoming().keys().hasOnly(['latestVersionCode', 'latestVersionName', 'title', 'message', 'whatsNew', 'updateUrl', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                                isValidAppReleaseConfig(incoming())) ||
+                               (docId == 'data_policy' &&
+                                incoming().keys().hasAll(['policyVersion', 'maxProfileDocSizeMb', 'maxDocsPerProfile', 'storyRetentionHours', 'communityPostRetentionHours', 'storageWarningThresholdMb', 'autoCleanExpiredMedia', 'enforceStrictCompression', 'policySummary', 'updatedBy', 'updatedAt']) &&
+                                incoming().keys().hasOnly(['policyVersion', 'maxProfileDocSizeMb', 'maxDocsPerProfile', 'storyRetentionHours', 'communityPostRetentionHours', 'storageWarningThresholdMb', 'autoCleanExpiredMedia', 'enforceStrictCompression', 'policySummary', 'updatedBy', 'updatedAt']) &&
+                                isValidDataStorePolicy(incoming())) ||
+                               (docId == 'admin_controls' &&
+                                incoming().keys().hasAll(['maintenanceMode', 'maintenanceMessage', 'storiesEnabled', 'communityLoungeEnabled', 'directChatEnabled', 'newTripsEnabled', 'broadcastEnabled', 'broadcastLevel', 'broadcastTitle', 'broadcastMessage', 'updatedBy', 'updatedAt']) &&
+                                incoming().keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'storiesEnabled', 'communityLoungeEnabled', 'directChatEnabled', 'newTripsEnabled', 'broadcastEnabled', 'broadcastLevel', 'broadcastTitle', 'broadcastMessage', 'updatedBy', 'updatedAt']) &&
+                                isValidAdminRuntimeControls(incoming()))
+                             );
+      allow delete: if canManageAdminControls() && docId in ['release', 'data_policy', 'admin_controls'];
+    }
+
+    // Immutable Admin Audit Trail (Moderators+ log actions, Co-Admin+ read, ONLY Super Owner can clear)
+    match /admin_audit_logs/{logId} {
+      allow get: if canManageAdminControls() && isValidId(logId);
+      allow list: if canManageAdminControls();
+      allow create: if canModerateAdminContent() &&
+                       isValidId(logId) &&
+                       incoming().keys().hasAll(['actionType', 'title', 'details', 'actorAlias', 'createdAt']) &&
+                       incoming().keys().hasOnly(['actionType', 'title', 'details', 'actorAlias', 'createdAt']) &&
+                       isValidAdminAuditLog(incoming());
+      allow update: if false;
+      allow delete: if isAppOwner() && isValidId(logId);
+    }
+
+    // Super-Owner-Managed Admin Team Roster (RBAC: CO_ADMIN, MODERATOR, ANALYST)
+    match /admin_team_members/{memberEmail} {
+      allow get: if isAppOwner() ||
+                    (hasVerifiedEmail() &&
+                     isValidTeamEmailKey(memberEmail) &&
+                     request.auth.token.email.lower() == memberEmail);
+      allow list: if isAppOwner();
+      allow create: if isAppOwner() &&
+                       incoming().keys().hasAll(['email', 'displayName', 'role', 'active', 'addedBy', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['email', 'displayName', 'role', 'active', 'note', 'addedBy', 'createdAt', 'updatedAt']) &&
+                       isValidAdminTeamMember(incoming(), memberEmail);
+      allow update: if isAppOwner() &&
+                       isValidAdminTeamMember(incoming(), memberEmail) &&
+                       incoming().email == existing().email &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'active', 'note', 'updatedAt']);
+      allow delete: if isAppOwner() && isValidTeamEmailKey(memberEmail);
+    }
+
+    // Public App Release Changelog History (Owner & Co-Admin publish; public website reads live)
+    match /app_releases/{releaseId} {
+      allow get, list: if true;
+      allow create, update: if canManageAdminControls() &&
+                               isValidId(releaseId) &&
+                               incoming().keys().hasAll(['latestVersionCode', 'latestVersionName', 'title', 'message', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                               incoming().keys().hasOnly(['latestVersionCode', 'latestVersionName', 'title', 'message', 'whatsNew', 'updateUrl', 'forceUpdate', 'updatedBy', 'updatedAt']) &&
+                               isValidAppReleaseConfig(incoming());
+      allow delete: if canManageAdminControls() && isValidId(releaseId);
+    }
+
+    // UGC Content Safety Reports (Play Store UGC Policy — users submit, Owner/Co-Admin/Moderator moderate)
+    match /content_reports/{reportId} {
+      allow get, list: if canModerateAdminContent();
+      allow create: if isSignedIn() &&
+                       isValidId(reportId) &&
+                       incoming().reporterUid == request.auth.uid &&
+                       incoming().targetType in ['community_post', 'story', 'user'] &&
+                       incoming().targetId is string && incoming().targetId.size() >= 1 && incoming().targetId.size() <= 128 &&
+                       incoming().targetAuthorUid is string && incoming().targetAuthorUid.size() >= 1 && incoming().targetAuthorUid.size() <= 128 &&
+                       incoming().targetAuthorName is string && incoming().targetAuthorName.size() >= 1 && incoming().targetAuthorName.size() <= 80 &&
+                       incoming().reason is string && incoming().reason.size() >= 1 && incoming().reason.size() <= 80 &&
+                       (!('details' in incoming()) || (incoming().details is string && incoming().details.size() <= 400)) &&
+                       (!('targetPreview' in incoming()) || (incoming().targetPreview is string && incoming().targetPreview.size() <= 240)) &&
+                       incoming().status == 'open' &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().keys().hasAll(['reporterUid', 'targetType', 'targetId', 'targetAuthorUid', 'targetAuthorName', 'reason', 'status', 'createdAt']) &&
+                       incoming().keys().hasOnly(['reporterUid', 'targetType', 'targetId', 'targetAuthorUid', 'targetAuthorName', 'reason', 'details', 'targetPreview', 'status', 'createdAt']);
+      allow update: if canModerateAdminContent() &&
+                       isValidId(reportId) &&
+                       incoming().status in ['open', 'reviewed', 'resolved'] &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+      allow delete: if canModerateAdminContent() && isValidId(reportId);
+    }
+
+    // Social Follow Connections (supports pending Follow Request -> Accept / Decline flow)
+    match /user_follows/{followId} {
+      allow get: if isSignedIn() && isValidId(followId) &&
+                    (resource == null ||
+                     existing().followerUid == request.auth.uid ||
+                     existing().followingUid == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (existing().followerUid == request.auth.uid ||
+                      existing().followingUid == request.auth.uid);
+      allow create: if isSignedIn() &&
+                       isValidId(followId) &&
+                       isValidUserFollow(incoming()) &&
+                       incoming().followerUid == request.auth.uid &&
+                       incoming().followingUid != request.auth.uid &&
+                       (!('status' in incoming()) || incoming().status == 'pending') &&
+                       followId == incoming().followerUid + '_' + incoming().followingUid &&
+                       incoming().keys().hasAll(['followerUid', 'followingUid', 'followerName', 'followingName', 'createdAt']) &&
+                       incoming().keys().hasOnly(['followerUid', 'followingUid', 'followerName', 'followingName', 'status', 'createdAt', 'updatedAt']);
+      allow update: if isSignedIn() &&
+                       isValidId(followId) &&
+                       isValidUserFollow(incoming()) &&
+                       existing().followingUid == request.auth.uid &&
+                       ('status' in existing()) &&
+                       existing().status == 'pending' &&
+                       incoming().status == 'accepted' &&
+                       incoming().followerUid == existing().followerUid &&
+                       incoming().followingUid == existing().followingUid &&
+                       incoming().followerName == existing().followerName &&
+                       incoming().followingName == existing().followingName &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(followId) &&
+                       (resource == null ||
+                        existing().followerUid == request.auth.uid ||
+                        existing().followingUid == request.auth.uid);
+    }
+
+    // Sequential TRAOM ID Counter (monotonically allocates TBB-01, TBB-02, ...)
+    match /app_meta/{docId} {
+      allow get: if isSignedIn() && docId == 'tbb_id_counter';
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       docId == 'tbb_id_counter' &&
+                       incoming().nextNumber == 2 &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().keys().hasAll(['nextNumber', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['nextNumber', 'updatedAt']);
+      allow update: if isSignedIn() &&
+                       docId == 'tbb_id_counter' &&
+                       existing().nextNumber is int &&
+                       incoming().nextNumber == existing().nextNumber + 1 &&
+                       incoming().nextNumber <= 9999999 &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       incoming().keys().hasAll(['nextNumber', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['nextNumber', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Unique TRAOM ID Claim Registry (e.g., /traom_ids/TBB-01 -> { traomId, uid, createdAt })
+    match /traom_ids/{traomId} {
+      allow get: if isSignedIn() && traomId.matches('^TBB-[0-9]{2,7}$');
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       traomId.matches('^TBB-[0-9]{2,7}$') &&
+                       incoming().traomId == traomId &&
+                       (incoming().uid == request.auth.uid || (isAppOwner() && isValidId(incoming().uid))) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().keys().hasAll(['traomId', 'uid', 'createdAt']) &&
+                       incoming().keys().hasOnly(['traomId', 'uid', 'createdAt']);
+      allow update: if false;
+      allow delete: if isSignedIn() &&
+                       traomId.matches('^TBB-[0-9]{2,7}$') &&
+                       (resource == null || existing().uid == request.auth.uid);
+    }
+
+    // 1-on-1 Private Direct Chats (Strictly between Mutual Followers)
+    match /direct_chats/{chatId} {
+      allow get: if isSignedIn() &&
+                    chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                    (resource == null || (request.auth.uid in existing().participantUids));
+      allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
+      allow create: if isSignedIn() &&
+                       chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                       isValidDirectChat(incoming()) &&
+                       isValidDirectChatReadReceiptCreate(incoming()) &&
+                       chatId == 'dm_' + incoming().participantUids[0] + '_' + incoming().participantUids[1] &&
+                       (request.auth.uid in incoming().participantUids) &&
+                       isMutualFollowers(incoming().participantUids[0], incoming().participantUids[1]) &&
+                       incoming().keys().hasAll(['participantUids', 'participantNames', 'lastMessage', 'lastSenderUid', 'lastSenderName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['participantUids', 'participantNames', 'lastMessage', 'lastSenderUid', 'lastSenderName', 'lastMessageAt', 'unreadByUids', 'readAtByUid', 'createdAt', 'updatedAt']);
+      allow update: if isSignedIn() &&
+                       chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                       isValidDirectChat(incoming()) &&
+                       isValidDirectChatReadReceiptUpdate(incoming(), existing()) &&
+                       isValidDirectChatClearedAtUpdate(incoming(), existing()) &&
+                       isValidDirectChatHiddenUpdate(incoming(), existing()) &&
+                       isValidDirectChatTypingUpdate(incoming(), existing()) &&
+                       (request.auth.uid in existing().participantUids) &&
+                       incoming().participantUids == existing().participantUids &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['participantNames', 'lastMessage', 'lastSenderUid', 'lastSenderName', 'lastMessageAt', 'unreadByUids', 'readAtByUid', 'clearedAtByUid', 'hiddenForUids', 'typingByUid', 'updatedAt']);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+                      chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                      isValidId(messageId) &&
+                      (
+                        (resource != null && (request.auth.uid in existing().participantUids)) ||
+                        (exists(/databases/$(database)/documents/direct_chats/$(chatId)) &&
+                         (request.auth.uid in get(/databases/$(database)/documents/direct_chats/$(chatId)).data.participantUids))
+                      );
+        allow list: if isSignedIn() &&
+                       chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                       (request.auth.uid in existing().participantUids);
+        allow create: if isSignedIn() &&
+                         chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                         isValidId(messageId) &&
+                         isValidDirectMessage(incoming()) &&
+                         incoming().chatId == chatId &&
+                         incoming().senderId == request.auth.uid &&
+                         exists(/databases/$(database)/documents/direct_chats/$(chatId)) &&
+                         (request.auth.uid in get(/databases/$(database)/documents/direct_chats/$(chatId)).data.participantUids) &&
+                         incoming().participantUids == get(/databases/$(database)/documents/direct_chats/$(chatId)).data.participantUids &&
+                         incoming().keys().hasAll(['chatId', 'participantUids', 'senderId', 'senderName', 'content', 'createdAt']) &&
+                         incoming().keys().hasOnly(['chatId', 'participantUids', 'senderId', 'senderName', 'content', 'storyRefId', 'storyRefCaption', 'replyToId', 'replyToSenderName', 'replyToContent', 'createdAt']);
+        allow update: if isSignedIn() &&
+                         chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                         isValidId(messageId) &&
+                         isValidDirectMessage(incoming()) &&
+                         (request.auth.uid in existing().participantUids) &&
+                         incoming().chatId == existing().chatId &&
+                         incoming().participantUids == existing().participantUids &&
+                         incoming().senderId == existing().senderId &&
+                         incoming().senderName == existing().senderName &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deletedForUids']) &&
+                             incoming().deletedForUids is list &&
+                             incoming().deletedForUids.size() <= 2 &&
+                             (request.auth.uid in incoming().deletedForUids) &&
+                             incoming().deletedForUids.removeAll([request.auth.uid]) ==
+                               (('deletedForUids' in existing()) ? existing().deletedForUids.removeAll([request.auth.uid]) : [])
+                           ) || (
+                             existing().senderId == request.auth.uid &&
+                             incoming().deletedForEveryone == true &&
+                             incoming().content == 'This message was deleted' &&
+                             (!('storyRefId' in incoming()) || incoming().storyRefId == '') &&
+                             (!('storyRefCaption' in incoming()) || incoming().storyRefCaption == '') &&
+                             (!('replyToId' in incoming()) || incoming().replyToId == '') &&
+                             (!('replyToSenderName' in incoming()) || incoming().replyToSenderName == '') &&
+                             (!('replyToContent' in incoming()) || incoming().replyToContent == '') &&
+                             incoming().deletedAt is timestamp && incoming().deletedAt <= request.time &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'storyRefId', 'storyRefCaption', 'replyToId', 'replyToSenderName', 'replyToContent', 'deletedForEveryone', 'deletedAt'])
+                           ) || (
+                             existing().senderId == request.auth.uid &&
+                             (!('deletedForEveryone' in existing()) || existing().deletedForEveryone == false) &&
+                             incoming().edited == true &&
+                             incoming().content is string && incoming().content.size() >= 1 && incoming().content.size() <= 1000 &&
+                             incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['content', 'edited', 'updatedAt'])
+                           )
+                         );
+        allow delete: if isSignedIn() &&
+                         chatId.matches('^dm_[A-Za-z0-9_-]{1,128}_[A-Za-z0-9_-]{1,128}$') &&
+                         isValidId(messageId) &&
+                         (resource == null || existing().senderId == request.auth.uid);
+      }
+    }
+  }
+}

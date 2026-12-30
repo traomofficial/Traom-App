@@ -1,0 +1,6 @@
+{
+  "name": "Traom",
+  "description": "Group travel companion with shared trips, realtime group chat, expense splitting, budget estimator, and live location.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

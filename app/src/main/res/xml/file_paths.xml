@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="story_capture_cache"
+        path="story_captures/" />
+    <cache-path
+        name="shared_cards_cache"
+        path="shared_cards/" />
+    <cache-path
+        name="shared_pdfs_cache"
+        path="shared_pdfs/" />
+    <files-path
+        name="story_videos_files"
+        path="story_videos/" />
+</paths>
